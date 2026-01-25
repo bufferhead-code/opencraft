@@ -13,9 +13,10 @@
   "dependencies": {
     "@elysiajs/cors": "^0.8.0",
     "@fastify/cors": "^9.0.1",
+    "dotenv": "^17.2.3",
     "elysia": "^0.8.17",
     "fastify": "^4.26.2",
-    "node-llama-cpp": "^2.8.8",
+    "openai": "^6.16.0",
     "path": "^0.12.7",
     "sqlite": "^5.1.1",
     "sqlite3": "^5.1.7",

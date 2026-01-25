@@ -3,11 +3,19 @@ import sqlite3 from 'sqlite3';
 import { open } from 'sqlite';
 import { fileURLToPath } from "url";
 import path from "path";
-import { LlamaChatSession, LlamaContext, LlamaJsonSchemaGrammar, LlamaModel } from "node-llama-cpp";
 import cors from '@fastify/cors'
+import { OpenAI } from 'openai';
+import dotenv from 'dotenv';
+
+dotenv.config();
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+const openai = new OpenAI({
+    baseURL: process.env.LLM_ENDPOINT || 'http://localhost:11434/v1',
+    apiKey: process.env.LLM_API_KEY || 'ollama',
+});
 
 let db;
 
@@ -60,30 +68,17 @@ async function craftNewWord(firstWord, secondWord) {
     }
 
     console.log(firstWord, secondWord);
-    const __dirname = path.dirname(fileURLToPath(import.meta.url));
-    const model = new LlamaModel({
-        modelPath: path.join(__dirname, "models", "mistral-7b-instruct-v0.1.Q8_0.gguf"),
-    });
-    const context = new LlamaContext({model, seed: 0});
-    const session = new LlamaChatSession({context});
+    
+    const result = await generateWord(firstWord, secondWord);
 
-    const grammar = new LlamaJsonSchemaGrammar({
-        "type": "object",
-        "properties": {
-            "answer": {
-                "type": "string"
-            },
-        }
-    });
-
-    const result = await generateWord(firstWord, secondWord, session, grammar, context);
-
-    await cacheNewWord(firstWord, secondWord, result.result, result.emoji);
+    if (result.result) {
+        await cacheNewWord(firstWord, secondWord, result.result, result.emoji);
+    }
 
     return result;
 }
 
-async function generateWord(firstWord, secondWord, session, grammar, context) {
+async function generateWord(firstWord, secondWord) {
     const systemPrompt =
         'You are a helpful assistant that helps people to craft new things by combining two words into a new word. ' +
         'The most important rules that you have to follow with every single answer that you are not allowed to use the words ' + firstWord + " and " + secondWord + ' as part of your answer and that you are only allowed to answer with one thing. ' +
@@ -93,40 +88,50 @@ async function generateWord(firstWord, secondWord, session, grammar, context) {
         'The order of the both words does not matter, both are equally important. ' +
         'The answer has to be related to both words and the context of the words. ' +
         'The answer can either be a combination of the words or the role of one word in relation to the other. ' +
-        'Answers can be things, materials, people, companies, animals, occupations, food, places, objects, emotions, events, concepts, natural phenomena, body parts, vehicles, sports, clothing, furniture, technology, buildings, technology, instruments, beverages, plants, academic subjects and everything else you can think of that is a noun.'
+        'Answers can be things, materials, people, companies, animals, occupations, food, places, objects, emotions, events, concepts, natural phenomena, body parts, vehicles, sports, clothing, furniture, technology, buildings, technology, instruments, beverages, plants, academic subjects and everything else you can think of that is a noun. ' +
+        'Reply with JSON in the format: {"answer": "result"}'
 
-    const emojiSystemPrompt = 'Reply with one emoji the word. Use the UTF-8 encoding.';
+    const emojiSystemPrompt = 'Reply with one emoji for the given word. Use the UTF-8 encoding. Reply with JSON in the format: {"answer": "emoji"}';
     const answerPrompt = 'Reply with the result of what would happen if you combine ' + firstWord + " and " + secondWord + '. The answer has to be related to both words and the context of the words and may not contain the words themselves. '
 
-    const q1 = firstWord + " and " + secondWord + " . ";
+    try {
+        const response = await openai.chat.completions.create({
+            model: process.env.LLM_MODEL || 'llama3',
+            messages: [
+                { role: 'system', content: systemPrompt },
+                { role: 'user', content: answerPrompt }
+            ],
+            response_format: { type: 'json_object' }
+        });
 
-    const promp = '<s>[INST] ' +
-        systemPrompt +
-        answerPrompt + '[/INST]</s>\n';
+        const resultJson = JSON.parse(response.choices[0].message.content);
+        const craftedWord = resultJson.answer;
 
-    const result = await session.prompt(promp, {
-        grammar,
-        maxTokens: context.getContextSize()
-    });
+        const emojiResponse = await openai.chat.completions.create({
+            model: process.env.LLM_MODEL || 'llama3',
+            messages: [
+                { role: 'system', content: emojiSystemPrompt },
+                { role: 'user', content: craftedWord }
+            ],
+            response_format: { type: 'json_object' }
+        });
 
+        const emojiJson = JSON.parse(emojiResponse.choices[0].message.content);
+        const emoji = emojiJson.answer;
 
-    const emojiPrompt = '<s>[INST] ' +
-        emojiSystemPrompt +
-        JSON.parse(result).answer + '[/INST]</s>\n';
+        if (craftedWord.toLowerCase().trim().split(' ').length > 3 ||
+            (craftedWord.toLowerCase().includes(firstWord.toLowerCase()) &&
+                craftedWord.toLowerCase().includes(secondWord.toLowerCase()) &&
+                craftedWord.length < (firstWord.length + secondWord.length + 2))
+        ) {
+            return { result: '', emoji: '' }
+        }
 
-    const emojiResult = await session.prompt(emojiPrompt, {
-        grammar,
-        maxTokens: context.getContextSize()
-    });
-
-    if (JSON.parse(result).answer.toLowerCase().trim().split(' ').length > 3 ||
-        (JSON.parse(result).answer.toLowerCase().includes(firstWord.toLowerCase()) &&
-            JSON.parse(result).answer.toLowerCase().includes(secondWord.toLowerCase()) &&
-            JSON.parse(result).answer.length < (firstWord.length + secondWord.length + 2))
-    ) {
-        return {result: '', emoji: ''}
+        return { result: capitalizeFirstLetter(craftedWord), emoji: emoji }
+    } catch (error) {
+        console.error('Error generating word:', error);
+        return { result: '', emoji: '' };
     }
-    return {result: capitalizeFirstLetter(JSON.parse(result).answer), emoji: JSON.parse(emojiResult).answer}
 }
 
 function capitalizeFirstLetter(string) {
@@ -143,12 +148,12 @@ fastify.route({
             200: {
                 type: 'object',
                 properties: {
-                    'Water + Fire': {type: 'string'},
-                    'Water + Earth': {type: 'string'},
-                    'Fire + Earth': {type: 'string'},
-                    'Water + Air': {type: 'string'},
-                    'Earth + Air': {type: 'string'},
-                    'Fire + Air': {type: 'string'}
+                    'Water + Fire': { type: 'object', properties: { result: { type: 'string' }, emoji: { type: 'string' } } },
+                    'Water + Earth': { type: 'object', properties: { result: { type: 'string' }, emoji: { type: 'string' } } },
+                    'Fire + Earth': { type: 'object', properties: { result: { type: 'string' }, emoji: { type: 'string' } } },
+                    'Water + Air': { type: 'object', properties: { result: { type: 'string' }, emoji: { type: 'string' } } },
+                    'Earth + Air': { type: 'object', properties: { result: { type: 'string' }, emoji: { type: 'string' } } },
+                    'Fire + Air': { type: 'object', properties: { result: { type: 'string' }, emoji: { type: 'string' } } }
                 }
             }
         },
@@ -180,8 +185,8 @@ fastify.route({
             200: {
                 type: 'object',
                 properties: {
-                    result: {type: 'string'},
-                    emoji: {type: 'string'}
+                    result: { type: 'string' },
+                    emoji: { type: 'string' }
                 }
             }
         }
@@ -205,7 +210,7 @@ fastify.route({
 })
 
 try {
-    await fastify.listen({port: 3000, host: '0.0.0.0'})
+    await fastify.listen({ port: 3000, host: '0.0.0.0' })
 } catch (err) {
     fastify.log.error(err)
     process.exit(1)
